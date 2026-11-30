@@ -1,4 +1,4 @@
-"""Broker core: queue, placement, node lifecycle and idle reaper.
+"""Broker core: queue, placement, node lifecycle, idle reaper and cost report.
 
 Everything is driven by the simulated clock. Each public method takes the lock,
 changes state and runs a scheduling pass.
@@ -26,6 +26,7 @@ from typing import Any
 from broker.clock import Event, SimClock
 from broker.models import Job, JobState, Priority
 from broker.provider import (
+    HOUR,
     MAX_ALIVE_NODES,
     MIN_BILLED_SECONDS,
     MINUTE,
@@ -69,6 +70,18 @@ class NodeInfo:
     jobs: list[str] = field(default_factory=list)
 
 
+@dataclass
+class Segment:
+    """One run of a job on a node. Cost per team is worked out from these."""
+
+    job_id: str
+    team: str
+    node_id: str
+    gpus: int
+    start: int
+    end: int | None = None
+
+
 class IdempotencyConflict(Exception):
     """Same idempotency key reused with a different job."""
 
@@ -91,6 +104,8 @@ class Broker:
         self.jobs: dict[str, Job] = {}
         self.idem: dict[tuple[str, str], str] = {}
         self.nodes: dict[str, NodeInfo] = {}
+        self.segments: list[Segment] = []
+        self.open_segment: dict[str, int] = {}  # job_id -> index into segments
         self.launch_blocked_until = 0
         self.backoff = BACKOFF_START
         self.retry_at: int | None = None
@@ -195,6 +210,68 @@ class Broker:
                     }
                 )
             return out
+
+    def cost_report(self, frm: int | None = None, to: int | None = None) -> dict[str, Any]:
+        """GPU-hours and cost per team in the window [frm, to] of simulated seconds.
+
+        A node has one owner, and the owner pays its whole bill. `direct_cost` is
+        the part used by jobs (gpus used / node gpus). The rest is `idle_cost`:
+        boot time, idle time, unused GPUs, duds and the 10-minute minimum. Nothing
+        is shared between teams, so team totals add up to the bill.
+        """
+        with self.lock:
+            now = self.now()
+            frm = 0 if frm is None else frm
+            to = now if to is None else min(to, now)
+            if to < frm:
+                raise ValueError("'to' must not be before 'from'")
+
+            gpu_hours: dict[str, float] = defaultdict(float)
+            direct: dict[str, float] = defaultdict(float)
+            bills: dict[str, float] = defaultdict(float)
+
+            # What each team's jobs used.
+            for seg in self.segments:
+                start = max(seg.start, frm)
+                end = min(now if seg.end is None else seg.end, to)
+                if end <= start:
+                    continue
+                node = self.provider.nodes[seg.node_id]
+                seconds = end - start
+                share_of_node = seg.gpus / node.gpus
+                gpu_hours[seg.team] += seconds * seg.gpus / HOUR
+                direct[seg.team] += seconds * share_of_node * node.price_per_hour / HOUR
+
+            # What each team pays: the whole bill for every node it owns.
+            for info in self.nodes.values():
+                node = self.provider.nodes[info.node_id]
+                billed = _billed_in_window(node, frm, to, now)
+                if billed:
+                    bills[info.team] += billed
+
+            submitted = Counter(j.team for j in self.jobs.values() if frm <= j.submitted_at <= to)
+            teams = {
+                team: {
+                    "jobs_submitted": submitted[team],
+                    "gpu_hours": round(gpu_hours[team], 3),
+                    "direct_cost": round(direct[team], 2),
+                    "idle_cost": round(max(bills[team] - direct[team], 0.0), 2),
+                    "total_cost": round(bills[team], 2),
+                }
+                for team in sorted(set(bills) | set(direct) | set(submitted))
+            }
+            total = sum(bills.values())
+            total_direct = sum(direct.values())
+            return {
+                "from": frm,
+                "to": to,
+                "gpu_hours": round(sum(gpu_hours.values()), 3),
+                "direct_cost": round(total_direct, 2),
+                "idle_cost": round(max(total - total_direct, 0.0), 2),
+                "total_cost": round(total, 2),
+                "utilization": round(total_direct / total, 3) if total else None,
+                "teams": teams,
+            }
 
     def summary(self) -> dict[str, Any]:
         with self.lock:
@@ -387,6 +464,8 @@ class Broker:
         job.move_to(JobState.RUNNING, self.now())
         info.jobs.append(job.job_id)
         info.idle_since = None
+        self.open_segment[job.job_id] = len(self.segments)
+        self.segments.append(Segment(job.job_id, job.team, node_id, job.gpus, self.now()))
         self.clock.schedule_in(
             job.run_seconds(), "job_end", {"job_id": job.job_id, "attempt": job.attempts}
         )
@@ -520,9 +599,10 @@ class Broker:
         self.clock.schedule(close_at, "idle_check", {"node_id": info.node_id, "since": self.now()})
 
     def _release(self, job: Job) -> None:
-        """Take a running job off its node."""
+        """Take a running job off its node and close its run segment."""
         info = self.nodes[job.node_id]
         info.jobs.remove(job.job_id)
+        self.segments[self.open_segment.pop(job.job_id)].end = self.now()
         self._needs_pass = True
         if not info.jobs and not info.closed:
             if info.draining:
@@ -603,3 +683,16 @@ class Broker:
             priority.value,
         )
         return job, True
+
+
+def _billed_in_window(node: Node, frm: int, to: int, now: int) -> float:
+    """Part of a node's bill that falls inside [frm, to]."""
+    end = node.ended_at()
+    end = now if end is None or end > now else end
+    start, stop = max(node.launched_at, frm), min(end, to)
+    cost = max(stop - start, 0) * node.price_per_hour / HOUR
+    # The 10-minute minimum top-up is billed at the moment the node ends.
+    short = MIN_BILLED_SECONDS - (end - node.launched_at)
+    if short > 0 and frm <= end <= to:
+        cost += short * node.price_per_hour / HOUR
+    return cost

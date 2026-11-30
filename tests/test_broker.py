@@ -242,6 +242,24 @@ def test_never_more_than_ten_nodes():
     assert all(j.state is JobState.SUCCEEDED for j in jobs)
 
 
+def test_cost_report_adds_up_to_the_bill():
+    b = calm()
+    b.submit("nlp", 4, 90)
+    b.submit("vision", 1, 30)
+    b.submit("vision", 2, 45)
+    b.advance(4 * 60 * MIN)
+    r = b.cost_report()
+    assert r["total_cost"] == pytest.approx(b.provider.total_cost(), abs=0.01)
+    assert sum(t["total_cost"] for t in r["teams"].values()) == pytest.approx(
+        r["total_cost"], abs=0.05
+    )
+    assert r["teams"]["nlp"]["gpu_hours"] == pytest.approx(6.0)
+    # two halves of the window add up to the whole
+    half = b.now() // 2
+    first, second = b.cost_report(0, half), b.cost_report(half, b.now())
+    assert first["total_cost"] + second["total_cost"] == pytest.approx(r["total_cost"], abs=0.02)
+
+
 def test_trace_outcomes_are_respected():
     b = calm()
     failed, _ = b.submit("nlp", 1, 60, actual_minutes=5, outcome="failed")
@@ -278,6 +296,21 @@ def test_launches_and_empty_nodes_are_not_shared_between_teams():
     assert a.state is JobState.SUCCEEDED and b.node_view()[0]["free_gpus"] == 1
     later, _ = b.submit("team-b", gpus=1, estimated_minutes=5)
     assert later.state is JobState.QUEUED  # an empty node still belongs to team-a
+
+
+def test_busy_mixed_workload_never_mixes_teams_on_a_node():
+    b = Broker(seed=5)  # with outages and duds
+    for i in range(120):
+        b.submit(f"team-{i * 7 % 4}", (1, 2, 4, 8)[i % 4], 20 + i % 50)
+        b.advance(2 * MIN)
+        for node in b.node_view():
+            assert {b.jobs[j].team for j in node["jobs"]} <= {node["team"]}
+    b.run_all()
+    assert all(j.state is JobState.SUCCEEDED for j in b.jobs.values())
+    teams_on_node: dict[str, set[str]] = {}
+    for seg in b.segments:
+        teams_on_node.setdefault(seg.node_id, set()).add(seg.team)
+    assert all(len(teams) == 1 for teams in teams_on_node.values())
 
 
 def test_high_priority_never_stops_a_running_job():
@@ -317,3 +350,32 @@ def test_fifo_ignores_priority_and_team_usage():
     b.advance(3 * 60 * MIN)
     assert b.queue() == jobs
     assert b.effective_rank(jobs[0]) == 0  # no aging
+
+
+def test_idle_cost_is_charged_to_the_node_owner():
+    b = calm()
+    a, _ = b.submit("team-a", gpus=2, estimated_minutes=60)  # half of a gpu-m
+    c, _ = b.submit("team-b", gpus=1, estimated_minutes=60)
+    b.run_all()
+    r = b.cost_report()
+    for job in (a, c):
+        node = b.provider.nodes[job.node_id]
+        team = r["teams"][job.team]
+        assert team["total_cost"] == pytest.approx(node.cost(b.now()), abs=0.01)
+        assert team["gpu_hours"] == pytest.approx(job.gpus)
+    # team-a used half of its node for an hour; the rest of that node's bill is its own
+    assert r["teams"]["team-a"]["direct_cost"] == pytest.approx(2.25)
+    assert r["teams"]["team-a"]["idle_cost"] > 2.25
+    assert r["teams"]["team-b"]["idle_cost"] < 0.5
+    assert r["gpu_hours"] == pytest.approx(3.0)
+    assert r["total_cost"] == pytest.approx(r["direct_cost"] + r["idle_cost"], abs=0.02)
+
+
+def test_dud_node_is_charged_to_the_team_it_was_launched_for():
+    b = Broker(provider_kwargs={"outage_start_prob": 0.0, "dud_rate": 1.0})
+    job, _ = b.submit("nlp", 1, 10)
+    b.cancel(job.job_id)
+    b.advance(20 * MIN)
+    team = b.cost_report()["teams"]["nlp"]
+    assert team["gpu_hours"] == 0 and team["direct_cost"] == 0
+    assert team["idle_cost"] == team["total_cost"] == pytest.approx(0.25)  # 15 min of gpu-s
