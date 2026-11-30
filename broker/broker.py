@@ -1,7 +1,7 @@
 """Broker core: queue, placement, node lifecycle, idle reaper and cost report.
 
 Everything is driven by the simulated clock. Each public method takes the lock,
-changes state and runs a scheduling pass.
+changes state, runs a scheduling pass, and saves a snapshot to the store.
 
 How a job runs:
 1. submit() adds it to the queue.
@@ -37,6 +37,7 @@ from broker.provider import (
     NodeState,
     QuotaExceeded,
 )
+from broker.store import Store
 
 log = logging.getLogger("broker")
 
@@ -90,14 +91,32 @@ class JobNotFound(Exception):
     pass
 
 
+def job_to_dict(job: Job) -> dict[str, Any]:
+    d = asdict(job)
+    d["priority"] = job.priority.value
+    d["state"] = job.state.value
+    d["outcome"] = job.outcome.value if job.outcome else None
+    return d
+
+
+def job_from_dict(d: dict[str, Any]) -> Job:
+    d = dict(d)
+    d["priority"] = Priority(d["priority"])
+    d["state"] = JobState(d["state"])
+    d["outcome"] = JobState(d["outcome"]) if d["outcome"] else None
+    return Job(**d)
+
+
 class Broker:
     def __init__(
         self,
+        store: Store | None = None,
         policy: Policy | None = None,
         seed: int = 42,
         provider_kwargs: dict[str, Any] | None = None,
     ) -> None:
         self.lock = threading.RLock()
+        self.store = store
         self.policy = policy or Policy()
         self.clock = SimClock()
         self.provider = FakeProvider(now=self.clock, seed=seed, **(provider_kwargs or {}))
@@ -112,6 +131,12 @@ class Broker:
         self.job_counter = 0
         self.stats: Counter[str] = Counter()
         self._needs_pass = False
+        # rows already saved in a state that can no longer change
+        self._saved_final_jobs: set[str] = set()
+        self._saved_closed_nodes: set[str] = set()
+        self._saved_ended_segments: set[int] = set()
+        if store is not None and store.has_state():
+            self._load()
 
     # ---- public API -------------------------------------------------------
 
@@ -134,6 +159,7 @@ class Broker:
                 team, gpus, estimated_minutes, priority, idempotency_key, actual_minutes, outcome
             )
             self._run_pass()
+            self._save()
             return job, created
 
     def cancel(self, job_id: str) -> Job:
@@ -148,6 +174,7 @@ class Broker:
                 log.info("job cancelled job=%s team=%s", job.job_id, job.team)
                 self._needs_pass = True
                 self._run_pass()
+                self._save()
             return job
 
     def get(self, job_id: str) -> Job:
@@ -163,12 +190,14 @@ class Broker:
         with self.lock:
             handled = self.clock.run_until(self.now() + seconds, self._handle)
             self._run_pass()
+            self._save()
             return handled
 
     def run_all(self) -> int:
         """Handle events until nothing is left (all jobs done, all nodes reaped)."""
         with self.lock:
             handled = self.clock.run_all(self._handle)
+            self._save()
             return handled
 
     def queue(self) -> list[Job]:
@@ -683,6 +712,98 @@ class Broker:
             priority.value,
         )
         return job, True
+
+    # ---- persistence ------------------------------------------------------
+
+    def _save(self) -> None:
+        if self.store is None:
+            return
+        jobs = [
+            job_to_dict(j) for j in self.jobs.values() if j.job_id not in self._saved_final_jobs
+        ]
+        nodes = [
+            {"node": asdict(self.provider.nodes[i.node_id]), "info": asdict(i)}
+            for i in self.nodes.values()
+            if i.node_id not in self._saved_closed_nodes
+        ]
+        segments = [
+            (idx, asdict(s))
+            for idx, s in enumerate(self.segments)
+            if idx not in self._saved_ended_segments
+        ]
+        self.store.save(jobs, nodes, segments, self._other_state())
+
+        # These can no longer change, so later saves can skip them.
+        self._saved_final_jobs.update(j["job_id"] for j in jobs if JobState(j["state"]).is_final)
+        self._saved_closed_nodes.update(n["info"]["node_id"] for n in nodes if n["info"]["closed"])
+        self._saved_ended_segments.update(i for i, s in segments if s["end"] is not None)
+
+    def _other_state(self) -> dict[str, Any]:
+        """Everything else needed to continue exactly where we stopped."""
+        version, numbers, gauss = self.provider.rng.getstate()
+        return {
+            "clock": self.clock.snapshot(),
+            "provider": {
+                "outage_until": self.provider.outage_until,
+                "counter": self.provider._counter,
+                "rng": [version, list(numbers), gauss],  # JSON has no tuples
+            },
+            "launch_blocked_until": self.launch_blocked_until,
+            "backoff": self.backoff,
+            "retry_at": self.retry_at,
+            "job_counter": self.job_counter,
+            "stats": dict(self.stats),
+        }
+
+    def _load(self) -> None:
+        state = self.store.load()
+        meta = state["meta"]
+
+        # Time continues from where it stopped, and the provider uses the same clock.
+        self.clock = SimClock.restore(meta["clock"])
+        self.provider.now = self.clock
+        saved = meta["provider"]
+        self.provider.outage_until = saved["outage_until"]
+        self.provider._counter = saved["counter"]
+        version, numbers, gauss = saved["rng"]
+        self.provider.rng.setstate((version, tuple(numbers), gauss))
+
+        for d in state["jobs"]:
+            job = job_from_dict(d)
+            self.jobs[job.job_id] = job
+            if job.idempotency_key is not None:
+                self.idem[(job.team, job.idempotency_key)] = job.job_id
+            if job.state.is_final:
+                self._saved_final_jobs.add(job.job_id)
+
+        # The same nodes are still alive, with the same owners.
+        for d in state["nodes"]:
+            node, info = Node(**d["node"]), NodeInfo(**d["info"])
+            self.provider.nodes[node.node_id] = node
+            self.nodes[info.node_id] = info
+            if info.closed:
+                self._saved_closed_nodes.add(info.node_id)
+
+        for idx, d in enumerate(state["segments"]):
+            seg = Segment(**d)
+            self.segments.append(seg)
+            if seg.end is None:
+                self.open_segment[seg.job_id] = idx
+            else:
+                self._saved_ended_segments.add(idx)
+
+        self.launch_blocked_until = meta["launch_blocked_until"]
+        self.backoff = meta["backoff"]
+        self.retry_at = meta["retry_at"]
+        self.job_counter = meta["job_counter"]
+        self.stats = Counter(meta["stats"])
+        log.info(
+            "state restored now=%s jobs=%s nodes=%s events=%s",
+            self.now(),
+            len(self.jobs),
+            len(self.nodes),
+            self.clock.pending(),
+        )
 
 
 def _billed_in_window(node: Node, frm: int, to: int, now: int) -> float:
