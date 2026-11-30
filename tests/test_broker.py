@@ -1,0 +1,226 @@
+import pytest
+
+from broker.broker import Broker, IdempotencyConflict, Policy
+from broker.models import JobState
+from broker.provider import MAX_ALIVE_NODES, NodeState
+
+MIN = 60
+
+
+def calm(policy: Policy | None = None, **kw) -> Broker:
+    """Broker on a provider with no outages and no duds."""
+    return Broker(policy=policy, provider_kwargs={"outage_start_prob": 0.0, "dud_rate": 0.0, **kw})
+
+
+def test_job_runs_once_node_is_ready_then_node_is_reaped():
+    b = calm()
+    job, created = b.submit("nlp", gpus=1, estimated_minutes=30)
+    assert created and job.state is JobState.QUEUED
+    [node] = b.node_view()
+    assert node["node_type"] == "gpu-s" and node["state"] == "pending"
+
+    b.advance(9 * MIN)  # boot takes 4-8 minutes, polled every 30 s
+    assert job.state is JobState.RUNNING and job.node_id == node["node_id"]
+
+    b.advance(30 * MIN)
+    assert job.state is JobState.SUCCEEDED
+    assert b.provider.describe(node["node_id"]) is NodeState.READY  # still inside idle window
+
+    b.advance(6 * MIN)
+    assert b.provider.describe(node["node_id"]) is NodeState.TERMINATED
+    assert b.stats["nodes_reaped_idle"] == 1
+    assert b.node_view() == []
+
+
+def test_submit_is_idempotent_per_team_and_key():
+    b = calm()
+    a, created_a = b.submit("nlp", 2, 30, idempotency_key="k1")
+    again, created_again = b.submit("nlp", 2, 30, idempotency_key="k1")
+    other_team, _ = b.submit("vision", 2, 30, idempotency_key="k1")
+    assert created_a and not created_again and again is a
+    assert other_team.job_id != a.job_id
+    with pytest.raises(IdempotencyConflict):
+        b.submit("nlp", 4, 30, idempotency_key="k1")
+    assert len(b.jobs) == 2
+
+
+def test_invalid_jobs_are_rejected():
+    b = calm()
+    for bad in [dict(gpus=3), dict(gpus=16), dict(estimated_minutes=0), dict(team="  ")]:
+        args = dict(team="nlp", gpus=1, estimated_minutes=10) | bad
+        with pytest.raises(ValueError):
+            b.submit(**args)
+    assert b.jobs == {}
+
+
+def test_small_jobs_are_packed_onto_a_free_node():
+    b = calm()
+    first, _ = b.submit("nlp", gpus=2, estimated_minutes=120)
+    assert b.node_view()[0]["node_type"] == "gpu-m"  # 4 GPUs for a 2-GPU job
+    b.advance(9 * MIN)
+    second, _ = b.submit("nlp", gpus=2, estimated_minutes=60)
+    assert second.state is JobState.RUNNING and second.node_id == first.node_id
+    assert b.stats["nodes_launched"] == 1
+
+
+def test_waiting_demand_is_grouped_into_one_launch():
+    b = calm()
+    b.submit("nlp", gpus=8, estimated_minutes=60)
+    b.advance(9 * MIN)  # the gpu-l is busy now
+    b.provider.outage_until = b.now() + 5 * MIN  # hold launches so jobs pile up
+    for _ in range(3):
+        b.submit("vision", gpus=2, estimated_minutes=30)
+    b.advance(12 * MIN)  # outage ends, the backoff retry launches once
+    launched = [n["node_type"] for n in b.node_view()]
+    assert sorted(launched) == ["gpu-l", "gpu-l"]  # one 8-GPU node for 3 x 2 GPUs
+
+
+def test_cancel_queued_and_running_jobs():
+    b = calm()
+    running, _ = b.submit("nlp", 1, 60)
+    b.advance(9 * MIN)
+    b.provider.outage_until = 10**9
+    queued, _ = b.submit("nlp", 4, 60)
+    b.cancel(queued.job_id)
+    b.cancel(running.job_id)
+    assert queued.state is running.state is JobState.CANCELLED
+    assert b.cancel(running.job_id).state is JobState.CANCELLED  # second cancel is a no-op
+    b.advance(120 * MIN)  # the old job_end event must not revive it
+    assert running.state is JobState.CANCELLED
+    assert b.provider.alive_count() == 0  # freed node was reaped
+
+
+def test_outage_backs_off_and_retries():
+    b = Broker(provider_kwargs={"outage_start_prob": 1.0, "outage_minutes": (10, 10)})
+    job, _ = b.submit("nlp", 1, 10)
+    assert b.stats["launch_capacity_errors"] == 1 and b.launch_blocked_until == 60
+    b.provider.outage_start_prob = 0.0
+    b.provider.dud_rate = 0.0
+    b.advance(30 * MIN)
+    assert b.stats["launch_capacity_errors"] >= 2  # retries during the outage
+    assert job.state in (JobState.RUNNING, JobState.SUCCEEDED)
+
+
+def test_backoff_doubles_up_to_ten_minutes():
+    b = calm()
+    b.provider.outage_until = 60 * MIN
+    b.submit("nlp", 1, 10)
+    retry_times = [b.launch_blocked_until // MIN]
+    while len(retry_times) < 6:
+        b.advance(b.launch_blocked_until - b.now())
+        retry_times.append(b.launch_blocked_until // MIN)
+    # waits of 1, 2, 4, 8, 10 and 10 minutes
+    assert retry_times == [1, 3, 7, 15, 25, 35]
+
+
+def test_idle_node_is_kept_until_the_paid_minimum_ends():
+    b = calm(Policy(idle_minutes=1))
+    job, _ = b.submit("nlp", 1, 60)
+    b.cancel(job.job_id)  # the node is still booting and has nothing to run
+    b.advance(10 * MIN - 1)
+    assert b.provider.alive_count() == 1
+    b.advance(1)
+    assert b.provider.alive_count() == 0
+
+
+def test_idle_node_is_closed_when_another_team_needs_the_slot():
+    b = calm(Policy(idle_minutes=60))
+    b.submit("idle-team", 8, 1)
+    for _ in range(MAX_ALIVE_NODES - 1):
+        b.submit("busy-team", 8, 120)
+    b.advance(15 * MIN)
+    [idle] = [n for n in b.node_view() if n["team"] == "idle-team"]
+    assert idle["jobs"] == [] and b.provider.alive_count() == MAX_ALIVE_NODES
+
+    job, _ = b.submit("new-team", 1, 10)
+    assert b.provider.describe(idle["node_id"]) is NodeState.TERMINATED
+    assert b.provider.alive_count() == MAX_ALIVE_NODES
+    b.advance(9 * MIN)
+    assert job.state is JobState.RUNNING and job.node_id != idle["node_id"]
+    assert b.stats["nodes_reaped_for_quota"] == 1
+
+
+def test_dud_node_is_replaced():
+    b = Broker(provider_kwargs={"outage_start_prob": 0.0, "dud_rate": 1.0})
+    job, _ = b.submit("nlp", 1, 10)
+    b.provider.dud_rate = 0.0
+    b.advance(14 * MIN)
+    assert job.state is JobState.QUEUED
+    b.advance(10 * MIN)  # dud reported at 15 min, replacement boots
+    assert b.stats["nodes_failed"] == 1 and b.stats["nodes_launched"] == 2
+    assert job.state in (JobState.RUNNING, JobState.SUCCEEDED)
+
+
+def test_never_more_than_ten_nodes():
+    b = calm()
+    jobs = [b.submit("vision", 8, 30)[0] for _ in range(15)]
+    peak = 0
+    for _ in range(40):
+        b.advance(5 * MIN)
+        peak = max(peak, b.provider.alive_count())
+    assert peak == MAX_ALIVE_NODES
+    assert all(j.state is JobState.SUCCEEDED for j in jobs)
+
+
+def test_trace_outcomes_are_respected():
+    b = calm()
+    failed, _ = b.submit("nlp", 1, 60, actual_minutes=5, outcome="failed")
+    b.advance(20 * MIN)
+    assert failed.state is JobState.FAILED
+    assert failed.finished_at - failed.started_at == 5 * MIN
+
+
+def test_job_never_lands_on_another_teams_node():
+    b = calm()
+    a, _ = b.submit("team-a", gpus=2, estimated_minutes=120)  # gpu-m: 2 GPUs stay free
+    b.advance(9 * MIN)
+    other, _ = b.submit("team-b", gpus=1, estimated_minutes=30)
+    assert other.state is JobState.QUEUED  # team-a's free GPUs are not an option
+    b.advance(9 * MIN)
+    assert other.state is JobState.RUNNING and other.node_id != a.node_id
+    assert {n["node_id"]: n["team"] for n in b.node_view()} == {
+        a.node_id: "team-a",
+        other.node_id: "team-b",
+    }
+
+
+def test_launches_and_empty_nodes_are_not_shared_between_teams():
+    b = calm()
+    b.provider.outage_until = 5 * MIN  # both jobs wait, then launch in one pass
+    b.submit("team-a", gpus=1, estimated_minutes=10)
+    b.submit("team-b", gpus=1, estimated_minutes=60)
+    b.advance(8 * MIN)
+    assert sorted(n["team"] for n in b.node_view()) == ["team-a", "team-b"]
+
+    b = calm(Policy(idle_minutes=60))
+    a, _ = b.submit("team-a", gpus=1, estimated_minutes=5)
+    b.advance(20 * MIN)
+    assert a.state is JobState.SUCCEEDED and b.node_view()[0]["free_gpus"] == 1
+    later, _ = b.submit("team-b", gpus=1, estimated_minutes=5)
+    assert later.state is JobState.QUEUED  # an empty node still belongs to team-a
+
+
+def test_high_priority_never_stops_a_running_job():
+    b = calm()
+    running = [b.submit("nlp", 8, 60, priority="low")[0] for _ in range(MAX_ALIVE_NODES)]
+    b.advance(9 * MIN)
+    assert all(j.state is JobState.RUNNING for j in running)
+    waiting, _ = b.submit("nlp", 8, 10, priority="normal")
+    high, _ = b.submit("nlp", 8, 10, priority="high")
+    assert [j.job_id for j in b.queue()] == [high.job_id, waiting.job_id]
+    b.advance(40 * MIN)
+    assert high.state is JobState.QUEUED  # it waits, even though only low jobs are running
+    b.run_all()
+    assert all(j.state is JobState.SUCCEEDED and j.attempts == 1 for j in running)
+    assert high.started_at <= waiting.started_at
+
+
+def test_scheduler_never_uses_the_actual_run_time():
+    def decisions(actual: int) -> tuple:
+        b = calm()
+        for i in range(15):
+            b.submit(f"team-{i % 3}", (1, 4, 8)[i % 3], 60, actual_minutes=actual)
+        b.advance(20 * MIN)  # nodes are running, but no job has ended yet
+        return b.node_view(), [j.job_id for j in b.queue()]
+
+    assert decisions(30) == decisions(600)
