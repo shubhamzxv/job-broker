@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections import Counter
+from collections import Counter, defaultdict, deque
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -49,8 +49,11 @@ MAX_NODE_GPUS = max(gpus for gpus, _ in NODE_TYPES.values())
 
 @dataclass
 class Policy:
-    name: str = "priority"
+    name: str = "fair"
     idle_minutes: int = 5
+    spot_for_low: bool = False  # run low-priority jobs on interruptible nodes
+    aging_minutes: int = 60  # a waiting job moves up one level this often (0 = off)
+    fifo: bool = False  # oldest job first, with no priority, aging or fairness
 
 
 @dataclass
@@ -60,7 +63,8 @@ class NodeInfo:
     node_id: str
     team: str  # the owner, which never changes
     ready_seen: bool = False
-    closed: bool = False  # failed or terminated
+    draining: bool = False  # it will be taken back soon, so it gets no new jobs
+    closed: bool = False  # failed, preempted or terminated
     idle_since: int | None = None
     jobs: list[str] = field(default_factory=list)
 
@@ -157,6 +161,14 @@ class Broker:
         with self.lock:
             return self._order([j for j in self.jobs.values() if j.state is JobState.QUEUED])
 
+    def effective_rank(self, job: Job) -> int:
+        """The job's priority rank after aging. It never goes above high."""
+        if self.policy.fifo or self.policy.aging_minutes <= 0:
+            return job.priority.rank
+        waited = self.now() - job.submitted_at
+        levels_up = waited // (self.policy.aging_minutes * MINUTE)
+        return min(job.priority.rank + levels_up, Priority.HIGH.rank)
+
     def node_view(self, include_closed: bool = False) -> list[dict[str, Any]]:
         with self.lock:
             now = self.now()
@@ -172,6 +184,7 @@ class Broker:
                         "node_type": node.node_type,
                         "state": node.state(now).value,
                         "interruptible": node.interruptible,
+                        "draining": info.draining,
                         "gpus": node.gpus,
                         "free_gpus": self._free_gpus(info) if not info.closed else 0,
                         "jobs": list(info.jobs),
@@ -204,6 +217,8 @@ class Broker:
             self._poll_node(d["node_id"])
         elif ev.kind == "job_end":
             self._job_end(d["job_id"], d["attempt"])
+        elif ev.kind == "preempt_notice":
+            self._preempt_notice(d["node_id"])
         elif ev.kind == "idle_check":
             self._idle_check(d["node_id"], d["since"])
         elif ev.kind == "retry_launch":
@@ -236,9 +251,25 @@ class Broker:
                     self.now() - node.launched_at,
                 )
                 self._mark_idle(info)
+                notice = self.provider.preemption_notice_at(node_id)
+                if notice is not None:
+                    self.clock.schedule(
+                        max(notice, self.now()), "preempt_notice", {"node_id": node_id}
+                    )
                 self._needs_pass = True
         else:
             self._close(node_id, state)
+
+    def _preempt_notice(self, node_id: str) -> None:
+        info = self.nodes[node_id]
+        if info.closed:
+            return
+        info.draining = True  # its jobs keep running until the node is taken back
+        log.warning("preemption notice node=%s jobs=%s", node_id, info.jobs)
+        preempt_at = self.provider.nodes[node_id].preempt_at
+        self.clock.schedule(max(preempt_at, self.now()), "poll_node", {"node_id": node_id})
+        if not info.jobs:
+            self._terminate(node_id, "draining")
 
     def _job_end(self, job_id: str, attempt: int) -> None:
         job = self.jobs[job_id]
@@ -266,13 +297,57 @@ class Broker:
             self._schedule()
 
     def _order(self, queued: list[Job]) -> list[Job]:
-        """Highest priority first, then oldest first. A running job is never
-        stopped for a higher-priority one."""
-        return sorted(queued, key=lambda j: (-j.priority.rank, j.submitted_at, j.job_id))
+        """Put the queue in order: priority (with aging), then fairness between
+        teams, then oldest first. This only decides which job starts next. A
+        running job is never stopped for a higher-priority one."""
+        oldest_first = sorted(queued, key=lambda j: (j.submitted_at, j.job_id))
+        if self.policy.fifo:
+            return oldest_first
+
+        gpus_used: Counter[str] = Counter()
+        for job in self.jobs.values():
+            if job.state is JobState.RUNNING:
+                gpus_used[job.team] += job.gpus
+
+        by_rank: dict[int, list[Job]] = defaultdict(list)
+        for job in oldest_first:
+            by_rank[self.effective_rank(job)].append(job)
+
+        ordered = []
+        for rank in sorted(by_rank, reverse=True):
+            ordered += self._take_turns(by_rank[rank], gpus_used)
+        return ordered
+
+    def _take_turns(self, jobs: list[Job], gpus_used: Counter[str]) -> list[Job]:
+        """Order jobs of the same rank. The team using the fewest GPUs goes next.
+
+        After each turn, the job's GPUs are added to its team's total as if it
+        had started. This stops one team from taking every turn. The totals
+        carry over to the next rank.
+        """
+        by_team: dict[str, deque[Job]] = defaultdict(deque)
+        for job in jobs:
+            by_team[job.team].append(job)
+
+        ordered = []
+        while by_team:
+            team = min(by_team, key=lambda t: (gpus_used[t], by_team[t][0].submitted_at, t))
+            job = by_team[team].popleft()
+            if not by_team[team]:
+                del by_team[team]
+            gpus_used[team] += job.gpus
+            ordered.append(job)
+        return ordered
 
     def _allowed_on(self, job: Job, node: Node) -> bool:
-        # security rule: teams never share a machine
-        return self.nodes[node.node_id].team == job.team
+        if self.nodes[node.node_id].team != job.team:
+            return False  # security rule: teams never share a machine
+        return not node.interruptible or self._spot_ok(job)
+
+    def _spot_ok(self, job: Job) -> bool:
+        """Only low-priority jobs may use interruptible nodes. This checks the
+        original priority, so aging does not change it."""
+        return self.policy.spot_for_low and job.priority is Priority.LOW
 
     def _best_fit(self, job: Job, free: dict[str, int]) -> str | None:
         best = None
@@ -294,7 +369,7 @@ class Broker:
         free = {
             info.node_id: self._free_gpus(info)
             for info in self.nodes.values()
-            if info.ready_seen and not info.closed
+            if info.ready_seen and not info.closed and not info.draining
         }
         unplaced = []
         for job in self._order(queued):
@@ -337,8 +412,13 @@ class Broker:
                 return  # all 10 nodes are busy, so wait for one to free up
 
             # The first job decides who gets the node. Only jobs of the same team
-            # can share it.
-            group = [j for j in waiting if j.team == waiting[0].team]
+            # (and the same kind of node) can share it.
+            first = waiting[0]
+            group = [
+                j
+                for j in waiting
+                if j.team == first.team and self._spot_ok(j) == self._spot_ok(first)
+            ]
             node = self._launch_for(group)
             if node is None:
                 return
@@ -370,10 +450,11 @@ class Broker:
     def _launch_for(self, group: list[Job]) -> Node | None:
         """Launch one node for these jobs, which are all from one team."""
         team = group[0].team
+        interruptible = self._spot_ok(group[0])
         gpus_needed = sum(job.gpus for job in group)
         node_type = self._launch_type(group[0].gpus, gpus_needed)
         try:
-            node = self.provider.launch_node(node_type)
+            node = self.provider.launch_node(node_type, interruptible=interruptible)
         except CapacityUnavailable as e:
             self.stats["launch_capacity_errors"] += 1
             self.launch_blocked_until = self.now() + self.backoff
@@ -389,10 +470,11 @@ class Broker:
         self.nodes[node.node_id] = NodeInfo(node.node_id, team)
         self.clock.schedule_in(POLL_SECONDS, "poll_node", {"node_id": node.node_id})
         log.info(
-            "node launched node=%s team=%s type=%s gpus_needed=%s",
+            "node launched node=%s team=%s type=%s interruptible=%s gpus_needed=%s",
             node.node_id,
             team,
             node_type,
+            interruptible,
             gpus_needed,
         )
         return node
@@ -443,7 +525,10 @@ class Broker:
         info.jobs.remove(job.job_id)
         self._needs_pass = True
         if not info.jobs and not info.closed:
-            self._mark_idle(info)
+            if info.draining:
+                self._terminate(info.node_id, "draining")
+            else:
+                self._mark_idle(info)
 
     def _terminate(self, node_id: str, reason: str) -> None:
         self.provider.terminate_node(node_id)
@@ -452,7 +537,7 @@ class Broker:
         log.info("node terminated node=%s reason=%s", node_id, reason)
 
     def _close(self, node_id: str, state: NodeState) -> None:
-        """The node failed or was terminated outside the broker."""
+        """The node failed, was preempted, or was terminated outside the broker."""
         info = self.nodes[node_id]
         info.closed = True
         self.stats[f"nodes_{state.value}"] += 1

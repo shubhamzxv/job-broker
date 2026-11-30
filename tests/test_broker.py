@@ -75,6 +75,43 @@ def test_waiting_demand_is_grouped_into_one_launch():
     assert sorted(launched) == ["gpu-l", "gpu-l"]  # one 8-GPU node for 3 x 2 GPUs
 
 
+def test_queue_order_priority_then_fairness_then_age():
+    b = calm()
+    b.provider.outage_until = 10**9  # nothing can launch: everything stays queued
+    a1, _ = b.submit("alpha", 1, 10, priority="normal")
+    a2, _ = b.submit("alpha", 1, 10, priority="normal")
+    low, _ = b.submit("beta", 1, 10, priority="low")
+    a3, _ = b.submit("alpha", 1, 10, priority="normal")
+    b1, _ = b.submit("beta", 1, 10, priority="normal")
+    high, _ = b.submit("gamma", 1, 10, priority="high")
+    order = [j.job_id for j in b.queue()]
+    # high first; among normal, beta gets a turn before alpha's 2nd and 3rd job
+    assert order == [high.job_id, a1.job_id, b1.job_id, a2.job_id, a3.job_id, low.job_id]
+
+
+def test_team_already_using_gpus_goes_after_a_team_using_none():
+    b = calm()
+    running, _ = b.submit("alpha", 1, 120)
+    b.advance(9 * MIN)
+    assert running.state is JobState.RUNNING
+
+    b.provider.outage_until = 10**9
+    alpha, _ = b.submit("alpha", 1, 10)
+    beta, _ = b.submit("beta", 1, 10)
+    assert b.queue() == [beta, alpha]  # alpha's job is older, but alpha is using a GPU
+
+
+def test_aging_lifts_waiting_jobs():
+    b = calm(Policy(aging_minutes=60))
+    b.provider.outage_until = 10**9
+    low, _ = b.submit("nlp", 1, 10, priority="low")
+    assert b.effective_rank(low) == 0
+    b.advance(61 * MIN)
+    assert b.effective_rank(low) == 1
+    b.advance(60 * MIN)
+    assert b.effective_rank(low) == 2  # capped at high
+
+
 def test_cancel_queued_and_running_jobs():
     b = calm()
     running, _ = b.submit("nlp", 1, 60)
@@ -151,6 +188,49 @@ def test_dud_node_is_replaced():
     assert job.state in (JobState.RUNNING, JobState.SUCCEEDED)
 
 
+def test_preempted_job_is_requeued_and_finishes():
+    b = calm(Policy(spot_for_low=True), interrupt_rate_per_hour=20.0)  # mean life 3 min
+    job, _ = b.submit("nlp", 4, 120, priority="low")
+    [node] = b.node_view()
+    assert node["interruptible"]
+    b.provider.interrupt_rate_per_hour = 1e-6  # the replacement lives long
+    b.advance(6 * 60 * MIN)
+    assert b.stats["nodes_preempted"] == 1 and b.stats["jobs_requeued"] == 1
+    assert job.state is JobState.SUCCEEDED and job.attempts == 2
+
+
+def test_node_gets_no_new_jobs_after_its_notice():
+    b = calm(Policy(spot_for_low=True))
+    first, _ = b.submit("nlp", 2, 120, priority="low")  # leaves 2 GPUs free
+    [view] = b.node_view()
+    node_id = view["node_id"]
+    b.provider.nodes[node_id].preempt_at = 60 * MIN
+
+    b.advance(57 * MIN)
+    before, _ = b.submit("nlp", 1, 120, priority="low")
+    assert before.node_id == node_id  # no notice yet, so it can be used
+
+    b.advance(1 * MIN)  # the notice comes 2 minutes before the node is taken back
+    after, _ = b.submit("nlp", 1, 120, priority="low")
+    assert after.state is JobState.QUEUED  # there is a free GPU, but not for new jobs
+    assert first.state is before.state is JobState.RUNNING
+
+    b.advance(2 * MIN)
+    assert b.provider.describe(node_id) is NodeState.PREEMPTED
+    assert b.stats["jobs_requeued"] == 2
+    assert first.node_id != node_id and before.node_id != node_id
+
+
+def test_normal_jobs_never_run_on_interruptible_nodes():
+    b = calm(Policy(spot_for_low=True))
+    low, _ = b.submit("nlp", 1, 600, priority="low")
+    b.advance(9 * MIN)
+    normal, _ = b.submit("nlp", 1, 60)
+    b.advance(9 * MIN)
+    assert b.provider.nodes[low.node_id].interruptible
+    assert not b.provider.nodes[normal.node_id].interruptible
+
+
 def test_never_more_than_ten_nodes():
     b = calm()
     jobs = [b.submit("vision", 8, 30)[0] for _ in range(15)]
@@ -224,3 +304,16 @@ def test_scheduler_never_uses_the_actual_run_time():
         return b.node_view(), [j.job_id for j in b.queue()]
 
     assert decisions(30) == decisions(600)
+
+
+def test_fifo_ignores_priority_and_team_usage():
+    b = calm(Policy(name="fifo", fifo=True))
+    b.provider.outage_until = 10**9
+    jobs = [
+        b.submit("alpha", 1, 10, priority="low")[0],
+        b.submit("alpha", 1, 10, priority="normal")[0],
+        b.submit("beta", 1, 10, priority="high")[0],
+    ]
+    b.advance(3 * 60 * MIN)
+    assert b.queue() == jobs
+    assert b.effective_rank(jobs[0]) == 0  # no aging
