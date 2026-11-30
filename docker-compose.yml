@@ -1,0 +1,18 @@
+services:
+  broker:
+    build: .
+    image: job-broker:dev
+    ports:
+      - "8000:8000"
+    environment:
+      BROKER_IDLE_MINUTES: "5"
+      BROKER_SEED: "42"
+      BROKER_LOG_LEVEL: "INFO"
+      BROKER_SPOT_FOR_LOW: "false"
+      BROKER_AGING_MINUTES: "60"
+    volumes:
+      - broker-data:/data   # SQLite lives here, survives restarts
+    restart: unless-stopped
+
+volumes:
+  broker-data:
