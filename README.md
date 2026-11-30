@@ -200,7 +200,7 @@ I started at 7:00 a.m. and finished at 10:20 a.m.
 ## Hours worked
 
 I worked approximately 2 hours and 30 minutes. I spent most of that time planning
-the project and unserstanding requirements.
+the project and understanding the requirements.
 
 ## AI tools used
 
