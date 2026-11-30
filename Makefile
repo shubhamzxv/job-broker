@@ -18,7 +18,7 @@ run:
 	uvicorn broker.api:app --reload --port 8000
 
 replay:
-	python -m replay.run_trace data/01a_trace.csv
+	python -m replay.run_trace data/01a_trace.csv --json out/replay.json
 
 docker:
 	docker build -t job-broker:dev .
